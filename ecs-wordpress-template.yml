@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Implantação de WordPress com Amazon ECS (Fargate), ALB e EFS para armazenamento persistente.
+  Requer uma VPC, 2 sub-redes publicas, 2 sub-redes privadas e um banco de dados RDS existente.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: O ID da sua VPC existente.
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID da Sub-rede Publica 1 (para o ALB).
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID da Sub-rede Publica 2 (para o ALB).
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID da Sub-rede Privada 1 (para ECS e EFS).
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID da Sub-rede Privada 2 (para ECS e EFS).
+  DBHost:
+    Type: String
+    Description: O endpoint (host) do seu banco de dados RDS.
+  DBName:
+    Type: String
+    Description: O nome do banco de dados no RDS.
+  DBUser:
+    Type: String
+    Description: O usuario mestre do banco de dados.
+  DBPassword:
+    Type: String
+    Description: A senha do banco de dados.
+    NoEcho: true
+
+Resources:
+  # --- Cluster ECS ---
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: wordpress-cluster
+
+  # --- Log Group ---
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/wordpress
+      RetentionInDays: 7
+
+  # --- IAM Role para Execução da Tarefa ---
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # --- Sistema de Arquivos EFS ---
+  EFSFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      PerformanceMode: generalPurpose
+      Encrypted: true
+      LifecyclePolicies:
+        - TransitionToIA: AFTER_30_DAYS
+      FileSystemTags:
+        - Key: Name
+          Value: wordpress-efs
+
+  # --- Mount Targets do EFS (um por sub-rede privada) ---
+  EFSMountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      SubnetId: !Ref PrivateSubnet1
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  EFSMountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      SubnetId: !Ref PrivateSubnet2
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  # --- Grupos de Segurança (Firewall) ---
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite trafego HTTP da internet para o ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: wordpress-alb-sg
+
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite trafego do ALB para as tarefas ECS
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: wordpress-ecs-sg
+
+  EFSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite trafego das tarefas ECS para o EFS
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049 # Porta NFS
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref ECSSecurityGroup
+      Tags:
+        - Key: Name
+          Value: wordpress-efs-sg
+
+  # --- Definição da Tarefa ECS ---
+  ECSTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: wordpress-task
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: 1024 # 1 vCPU
+      Memory: 2048 # 2 GB
+      ExecutionRoleArn: !Ref ECSTaskExecutionRole
+      Volumes:
+        - Name: wordpress-data
+          EFSVolumeConfiguration:
+            FileSystemId: !Ref EFSFileSystem
+            TransitEncryption: ENABLED
+      ContainerDefinitions:
+        - Name: wordpress
+          Image: wordpress:latest
+          PortMappings:
+            - ContainerPort: 80
+              Protocol: tcp
+          Environment:
+            - Name: WORDPRESS_DB_HOST
+              Value: !Ref DBHost
+            - Name: WORDPRESS_DB_NAME
+              Value: !Ref DBName
+            - Name: WORDPRESS_DB_USER
+              Value: !Ref DBUser
+            - Name: WORDPRESS_DB_PASSWORD
+              Value: !Ref DBPassword
+          MountPoints:
+            - SourceVolume: wordpress-data
+              ContainerPath: /var/www/html # Monta o EFS em todo o diretório do WordPress
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  # --- Application Load Balancer (ALB) ---
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: wordpress-alb
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  # --- Serviço ECS ---
+  ECSService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: wordpress-service
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref ECSTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2 # Começa com 2 instâncias para alta disponibilidade
+      HealthCheckGracePeriodSeconds: 60
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets:
+            - !Ref PrivateSubnet1
+            - !Ref PrivateSubnet2
+          SecurityGroups:
+            - !Ref ECSSecurityGroup
+      LoadBalancers:
+        - TargetGroupArn: !Ref ALBTargetGroup
+          ContainerName: wordpress
+          ContainerPort: 80
+    DependsOn:
+      - ALBListener # Garante que o ALB esteja pronto antes de iniciar o serviço
+
+  # --- Auto Scaling do ECS ---
+  ECSScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 6
+      MinCapacity: 2
+      ResourceId: !Sub service/${ECSCluster.ClusterName}/${ECSService.ServiceName}
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  ECSScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: ecs-cpu-scaling-policy
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ECSScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 75.0 # Escala quando a CPU média atingir 75%
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+
+Outputs:
+  WordPressURL:
+    Description: O URL para acessar sua instalação do WordPress.
+    Value: !Sub http://${ALB.DNSName}
